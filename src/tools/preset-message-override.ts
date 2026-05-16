@@ -1,170 +1,80 @@
-import type { AgentOverrideConfig, PluginConfig, Preset } from '../config';
 import { AGENT_ALIASES } from '../config/constants';
-import { getActiveRuntimePreset } from '../config/runtime-preset';
-
-interface ModelDescriptor {
-  providerID: string;
-  modelID: string;
-}
-
-/**
- * Extract the variant string from a preset's per-agent override.
- *
- * Precedence:
- *   1. override.variant (top-level scalar)
- *   2. first array-form model entry's `variant` field
- *
- * Returns undefined if no variant can be determined.
- */
-function resolveAgentVariant(
-  override: AgentOverrideConfig | undefined,
-): string | undefined {
-  if (!override) return undefined;
-  if (typeof override.variant === 'string') {
-    return override.variant;
-  }
-  if (Array.isArray(override.model) && override.model.length > 0) {
-    const first = override.model[0];
-    if (
-      typeof first === 'object' &&
-      first !== null &&
-      typeof (first as { variant?: unknown }).variant === 'string'
-    ) {
-      return (first as { variant?: string }).variant;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Resolve a model descriptor (`{ providerID, modelID }`) from a preset's
- * per-agent override. Handles both string and array forms.
- */
-function resolveAgentModel(
-  override: AgentOverrideConfig | undefined,
-): ModelDescriptor | undefined {
-  if (!override) return undefined;
-  let id: string | undefined;
-  if (typeof override.model === 'string') {
-    id = override.model;
-  } else if (Array.isArray(override.model) && override.model.length > 0) {
-    const first = override.model[0];
-    id =
-      typeof first === 'string'
-        ? first
-        : typeof (first as { id?: unknown }).id === 'string'
-          ? ((first as { id?: string }).id as string)
-          : undefined;
-  }
-  if (typeof id !== 'string') return undefined;
-  const parts = id.split('/');
-  if (parts.length < 2) return undefined;
-  return {
-    providerID: parts[0],
-    modelID: parts.slice(1).join('/'),
-  };
-}
-
-function lookupPresetAgent(
-  preset: Preset,
-  agentName: string,
-): AgentOverrideConfig | undefined {
-  if (preset[agentName]) return preset[agentName];
-  for (const [rawName, override] of Object.entries(preset)) {
-    if ((AGENT_ALIASES[rawName] ?? rawName) === agentName) {
-      return override;
-    }
-  }
-  return undefined;
-}
+import { readTuiSnapshot } from '../tui-state';
 
 /**
  * Apply the active runtime preset's model + variant to an in-flight chat
  * message.
  *
- * OpenCode reads the agent's effective model/variant from
- * `user.model.{providerID,modelID,variant}` captured on the user message,
- * not from the live agent config. Without this hook, `/preset` changes
- * affect only newly created sessions — existing sessions keep their
- * original model/variant.
+ * Reads resolved agent models from `tui-state.json` (populated by the
+ * preset manager and boot init) instead of re-parsing the preset config.
+ * This eliminates ~80 lines of model-resolution helpers.
  *
  * Technique adapted from `code-yeongyu/oh-my-openagent`'s
  * `ultrawork-model-override`. See
  * https://github.com/alvinunreal/oh-my-opencode-slim/issues/438 for context.
  *
  * No-op when:
- *   - No runtime preset is active.
- *   - The preset has no entry for the message's agent.
- *   - The current message already matches both target model and variant.
+ *   - No runtime preset is active (snapshot.activePreset is null).
+ *   - The agent has no model entry in the snapshot.
+ *   - The current message already matches the target model + variant.
  */
 export function applyPresetVariantOverride(
-  config: PluginConfig,
   agentName: string | undefined,
   output: { message?: Record<string, unknown> } | undefined,
-  log: (msg: string, extra?: Record<string, unknown>) => void = () => {},
 ): void {
   if (!output?.message) return;
 
-  const presetName = getActiveRuntimePreset();
-  if (!presetName) return;
+  const snapshot = readTuiSnapshot();
+  if (!snapshot.activePreset) return;
 
-  const preset = config.presets?.[presetName];
-  if (!preset) return;
-
-  const messageAgentRaw =
-    typeof output.message.agent === 'string'
+  const rawAgent =
+    agentName ??
+    (typeof output.message.agent === 'string'
       ? (output.message.agent as string)
-      : undefined;
-  const rawAgent = agentName ?? messageAgentRaw;
+      : undefined);
   if (!rawAgent) return;
+
   const resolvedAgent = AGENT_ALIASES[rawAgent] ?? rawAgent;
+  const modelStr = snapshot.agentModels[resolvedAgent];
+  if (!modelStr) return;
 
-  const presetAgent = lookupPresetAgent(preset, resolvedAgent);
-  if (!presetAgent) return;
+  const targetVariant = snapshot.agentVariants?.[resolvedAgent];
 
-  const targetVariant = resolveAgentVariant(presetAgent);
-  const targetModel = resolveAgentModel(presetAgent);
-  if (!targetVariant && !targetModel) return;
+  // Parse "providerID/modelID" string
+  const slash = modelStr.indexOf('/');
+  if (slash === -1) return;
+  const targetProvider = modelStr.slice(0, slash);
+  const targetModel = modelStr.slice(slash + 1);
 
-  const currentModelObj =
+  // Check if already matching
+  const currentModel =
     typeof output.message.model === 'object' && output.message.model !== null
       ? (output.message.model as Record<string, unknown>)
       : undefined;
-  const currentProvider =
-    currentModelObj && typeof currentModelObj.providerID === 'string'
-      ? (currentModelObj.providerID as string)
-      : undefined;
-  const currentModelID =
-    currentModelObj && typeof currentModelObj.modelID === 'string'
-      ? (currentModelObj.modelID as string)
-      : undefined;
   const currentVariant =
-    currentModelObj && typeof currentModelObj.variant === 'string'
-      ? (currentModelObj.variant as string)
+    currentModel && typeof currentModel.variant === 'string'
+      ? (currentModel.variant as string)
       : typeof output.message.variant === 'string'
         ? (output.message.variant as string)
         : undefined;
 
-  const sameModel = targetModel
-    ? currentProvider === targetModel.providerID &&
-      currentModelID === targetModel.modelID
-    : true;
-  const sameVariant = targetVariant ? currentVariant === targetVariant : true;
-  if (sameModel && sameVariant) return;
+  if (
+    currentModel?.providerID === targetProvider &&
+    currentModel?.modelID === targetModel &&
+    (!targetVariant || currentVariant === targetVariant)
+  ) {
+    return;
+  }
 
-  // Mutate the in-flight user message synchronously.
-  if (currentModelObj) {
-    if (targetModel) {
-      currentModelObj.providerID = targetModel.providerID;
-      currentModelObj.modelID = targetModel.modelID;
-    }
-    if (targetVariant) {
-      currentModelObj.variant = targetVariant;
-    }
-  } else if (targetModel) {
+  // Apply override
+  if (currentModel) {
+    currentModel.providerID = targetProvider;
+    currentModel.modelID = targetModel;
+    if (targetVariant) currentModel.variant = targetVariant;
+  } else {
     output.message.model = {
-      providerID: targetModel.providerID,
-      modelID: targetModel.modelID,
+      providerID: targetProvider,
+      modelID: targetModel,
       ...(targetVariant ? { variant: targetVariant } : {}),
     };
   }
@@ -172,18 +82,4 @@ export function applyPresetVariantOverride(
     output.message.variant = targetVariant;
     output.message.thinking = targetVariant;
   }
-
-  log(`[preset-message-override] applied for ${resolvedAgent}`, {
-    presetName,
-    from: {
-      providerID: currentProvider,
-      modelID: currentModelID,
-      variant: currentVariant,
-    },
-    to: {
-      providerID: targetModel?.providerID,
-      modelID: targetModel?.modelID,
-      variant: targetVariant,
-    },
-  });
 }

@@ -6,11 +6,6 @@ import type {
   Preset,
 } from '../config';
 import { AGENT_ALIASES } from '../config/constants';
-import {
-  getActiveRuntimePreset,
-  rollbackRuntimePreset,
-  setActiveRuntimePresetWithPrevious,
-} from '../config/runtime-preset';
 import { readTuiSnapshot, recordTuiAgentModels } from '../tui-state';
 import { createInternalAgentTextPart } from '../utils';
 
@@ -19,34 +14,23 @@ const COMMAND_NAME = 'preset';
 /**
  * Creates a preset manager for the /preset slash command.
  *
- * Uses the OpenCode SDK's client.config.update() to change agent models
- * and temperatures without restarting. The server invalidates its agent
- * cache and re-reads config on the next prompt.
+ * Persists the active preset and resolved agent models to tui-state.json,
+ * which serves as the single source of truth. The TUI sidebar polls this
+ * file every second, and the chat.message hook reads it to override
+ * in-flight model/variant.
  *
- * Note: activePreset is tracked in-memory only and resets on plugin reload.
- * If the user manually edits config or another mechanism changes agents,
- * this tracker may become stale until the next /preset call.
+ * client.config.update() is deferred via setImmediate to avoid
+ * UnknownError (#438) — writing config.json triggers Instance.dispose()
+ * synchronously, which kills the in-flight command processing.
  */
 export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
-  // Sync from module-level state in case of plugin re-init — the runtime
-  // preset persists across dispose()/re-init cycles.
+  // Sync from persisted state in case of plugin re-init.
+  const snapshot = readTuiSnapshot();
   let activePreset: string | null =
-    getActiveRuntimePreset() ?? config.preset ?? null;
+    snapshot.activePreset ?? config.preset ?? null;
 
-  // Holds the agent overrides for a pending SDK config.update() call.
-  // See the comment in switchPreset() for why the call is deferred.
-  let pendingConfigUpdate: Record<
-    string,
-    {
-      model?: string;
-      temperature?: number;
-      variant?: string;
-      options?: Record<string, unknown>;
-    }
-  > | null = null;
-
-  // Handle for the deferred setImmediate, used to cancel a pending update
-  // if the user switches presets again before the previous one fires.
+  // Guard against rapid re-entry (user typing /preset twice before
+  // setImmediate fires).
   let pendingImmediateHandle: ReturnType<typeof setImmediate> | null = null;
 
   /**
@@ -74,12 +58,10 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
     const presets = config.presets ?? {};
 
     if (!arg) {
-      // List available presets
       output.parts.push(createInternalAgentTextPart(formatPresetList(presets)));
       return;
     }
 
-    // Guard against multi-word arguments
     if (/\s/.test(arg)) {
       const suggestion = arg.split(/\s+/)[0];
       output.parts.push(
@@ -90,7 +72,6 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
       return;
     }
 
-    // Switch to named preset
     await switchPreset(arg, presets, output);
   }
 
@@ -114,7 +95,13 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
   }
 
   /**
-   * Switch to the given preset name by calling client.config.update().
+   * Switch to the given preset name.
+   *
+   * 1. Writes resolved agent models + variant + activePreset to tui-state.json
+   *    synchronously so the sidebar and subsequent /preset listing update.
+   * 2. Sends success message to the TUI.
+   * 3. Defers client.config.update() via setImmediate to avoid disposing
+   *    the instance mid-command (#438).
    */
   async function switchPreset(
     presetName: string,
@@ -136,10 +123,7 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
       return;
     }
 
-    // Build the agent config overrides from the preset.
-    // Each preset value is { agentName: AgentOverrideConfig }.
-    // We need to convert to SDK AgentConfig format:
-    // { agent: { agentName: { model, temperature, ... } } }
+    // Build agent config overrides for SDK config.update()
     const agentUpdates: Record<
       string,
       {
@@ -149,40 +133,36 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
         options?: Record<string, unknown>;
       }
     > = {};
+    const agentModels: Record<string, string> = {};
+    const agentVariants: Record<string, string> = {};
+
     for (const [agentName, override] of Object.entries(preset)) {
       const resolvedName = AGENT_ALIASES[agentName] ?? agentName;
       const agentConfig = mapOverrideToAgentConfig(override);
       if (Object.keys(agentConfig).length > 0) {
         agentUpdates[resolvedName] = agentConfig;
       }
+      if (typeof agentConfig.model === 'string') {
+        agentModels[resolvedName] = agentConfig.model;
+      }
+      if (typeof agentConfig.variant === 'string') {
+        agentVariants[resolvedName] = agentConfig.variant;
+      }
     }
 
     // Build reset updates for agents in the old preset but not the new one.
-    // The SDK accumulates client.config.update() calls, so switching from
-    // Preset A to Preset B leaks A's variant/temperature/options on agents
-    // that aren't in B. Reset them to the config-file baseline values.
-    const currentRuntimePreset = getActiveRuntimePreset();
+    const currentPreset = activePreset;
     const resetUpdates: Record<
       string,
-      {
-        model?: string;
-        temperature?: number;
-        variant?: string;
-        options?: Record<string, unknown>;
-      }
+      { model?: string; temperature?: number; variant?: string; options?: Record<string, unknown> }
     > = {};
-    if (currentRuntimePreset && config.presets?.[currentRuntimePreset]) {
-      const oldPreset = config.presets[currentRuntimePreset];
+    if (currentPreset && config.presets?.[currentPreset]) {
+      const oldPreset = config.presets[currentPreset];
       for (const rawName of Object.keys(oldPreset)) {
         const resolvedOld = AGENT_ALIASES[rawName] ?? rawName;
-        if (resolvedOld in agentUpdates) continue; // new preset handles this agent
+        if (resolvedOld in agentUpdates) continue;
         const baseline = config.agents?.[resolvedOld];
         if (baseline) {
-          // Note: mapOverrideToAgentConfig(baseline) only emits fields
-          // the baseline defines. Scalar fields (variant/temperature/options)
-          // not in baseline are NOT cleared here. The config() hook in
-          // src/index.ts handles complete cleanup using the previous
-          // preset's override keys to drive deletion.
           resetUpdates[resolvedOld] = mapOverrideToAgentConfig(baseline);
         }
       }
@@ -199,41 +179,30 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
       return;
     }
 
-    const previousPreset = activePreset;
-    setActiveRuntimePresetWithPrevious(presetName);
-
-    // Update in-memory tracking synchronously so the success message and
-    // any subsequent /preset (no-arg) listing reflect the switch.
-    const snapshotBefore = readTuiSnapshot();
-    const previousAgentModels = { ...snapshotBefore.agentModels };
-    const previousAgentVariants = { ...snapshotBefore.agentVariants };
-    const previousActivePreset = snapshotBefore.activePreset;
-    const agentModels = { ...snapshotBefore.agentModels };
-    const agentVariants = { ...snapshotBefore.agentVariants };
-    for (const [agentName, agentConfig] of Object.entries(allUpdates)) {
-      if (typeof agentConfig.model === 'string') {
-        agentModels[agentName] = agentConfig.model;
-      }
-      if (typeof agentConfig.variant === 'string') {
-        agentVariants[agentName] = agentConfig.variant;
-      } else {
-        delete agentVariants[agentName];
+    // Merge reset models into agentModels so the sidebar shows baseline
+    // models for agents that the new preset doesn't touch.
+    for (const [name, cfg] of Object.entries(resetUpdates)) {
+      if (typeof cfg.model === 'string' && !(name in agentModels)) {
+        agentModels[name] = cfg.model;
       }
     }
+
+    // Persist synchronously so sidebar + subsequent /preset reflect the switch.
+    const previousSnapshot = readTuiSnapshot();
     recordTuiAgentModels({
-      agentModels,
-      agentVariants,
+      agentModels: { ...previousSnapshot.agentModels, ...agentModels },
+      agentVariants: { ...previousSnapshot.agentVariants, ...agentVariants },
       activePreset: presetName,
     });
     activePreset = presetName;
 
+    // Build success message
     const summaryParts: string[] = [];
     for (const [name, cfg] of Object.entries(agentUpdates)) {
       const parts: string[] = [name];
       if (cfg.model) parts.push(`model: ${cfg.model}`);
       if (cfg.variant) parts.push(`variant: ${cfg.variant}`);
-      if (cfg.temperature !== undefined)
-        parts.push(`temp: ${cfg.temperature}`);
+      if (cfg.temperature !== undefined) parts.push(`temp: ${cfg.temperature}`);
       if (cfg.options) parts.push('options: yes');
       summaryParts.push(parts.join(' → '));
     }
@@ -249,48 +218,32 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
       ),
     );
 
-    // Defer the SDK config.update call until after the command response has
-    // been flushed. In OpenCode 1.15.x, client.config.update() writes
-    // <project>/config.json and synchronously disposes the active instance.
-    // If this happens during command.execute.before, the in-flight
-    // SessionPrompt.createUserMessage runs against the disposed instance and
-    // throws UnknownError, surfacing as a generic red error popup in the TUI.
-    // Deferring with setImmediate lets opencode finish delivering the
-    // success message above before the dispose fires.
-    // See https://github.com/alvinunreal/oh-my-opencode-slim/issues/438
+    // Defer config.update to avoid disposing the instance mid-command (#438).
     if (pendingImmediateHandle !== null) {
       clearImmediate(pendingImmediateHandle);
     }
-    pendingConfigUpdate = allUpdates;
     pendingImmediateHandle = setImmediate(() => {
       pendingImmediateHandle = null;
-      const updates = pendingConfigUpdate;
-      pendingConfigUpdate = null;
-      if (!updates) return;
-      ctx.client.config.update({ body: { agent: updates } }).catch((err) => {
-        rollbackRuntimePreset(previousPreset);
-        activePreset = previousPreset;
-        recordTuiAgentModels({
-          agentModels: previousAgentModels,
-          agentVariants: previousAgentVariants,
-          activePreset: previousActivePreset,
+      ctx.client.config
+        .update({ body: { agent: allUpdates } })
+        .catch((err) => {
+          // Roll back tui-state.json on failure
+          recordTuiAgentModels({
+            agentModels: previousSnapshot.agentModels,
+            agentVariants: previousSnapshot.agentVariants,
+            activePreset: previousSnapshot.activePreset,
+          });
+          activePreset = previousSnapshot.activePreset;
+          console.warn(
+            `[oh-my-opencode-slim] Preset switch "${presetName}" config update failed: ${String(err)}`,
+          );
         });
-        // The TUI response is already sent; surface the failure to logs.
-        console.warn(
-          `[oh-my-opencode-slim] Preset switch "${presetName}" config update failed: ${String(err)}`,
-        );
-      });
     });
   }
 
   /**
    * Map an AgentOverrideConfig (from plugin config) to the subset of
    * SDK AgentConfig fields that client.config.update() can apply at runtime.
-   *
-   * Excluded fields and why:
-   * - prompt, orchestratorPrompt: require restart (resolved at init by config() hook)
-   * - skills, mcps: plugin-level concern, not part of SDK AgentConfig
-   * - displayName: plugin-level concern, not part of SDK AgentConfig
    */
   function mapOverrideToAgentConfig(override: AgentOverrideConfig): {
     model?: string;
@@ -308,9 +261,6 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
     if (typeof override.model === 'string') {
       agentConfig.model = override.model;
     } else if (Array.isArray(override.model) && override.model.length > 0) {
-      // Array-form model (fallback chain): pick the first entry.
-      // The full chain resolution only happens at init time via config() hook,
-      // so at runtime we use the primary model from the array.
       const first = override.model[0];
       agentConfig.model = typeof first === 'string' ? first : first.id;
       if (typeof first !== 'string' && first.variant) {
@@ -371,9 +321,6 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
     return lines.join('\n');
   }
 
-  /**
-   * Resolve the first model from an array-form model entry.
-   */
   function resolveFirstModel(
     models: Array<string | ModelEntry>,
   ): string | undefined {

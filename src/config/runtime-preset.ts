@@ -1,37 +1,36 @@
 /**
- * Module-level runtime preset state.
+ * Shim: delegates to tui-state.json instead of module-level state.
  *
- * Survives plugin re-inits triggered by client.config.update() →
- * Instance.dispose(). The plugin function re-runs but this module-level
- * variable persists within the same Node.js process.
+ * Exists solely for backward compatibility with test files that import
+ * from '../config/runtime-preset'. The real preset state lives in
+ * tui-state.json (written by preset-manager.ts, read by loader.ts,
+ * chat.message hook, and TUI sidebar).
  */
-
-let activeRuntimePreset: string | null = null;
-
-export function setActiveRuntimePreset(name: string | null): void {
-  activeRuntimePreset = name;
-}
+import { readTuiSnapshot, recordTuiAgentModels } from '../tui-state';
 
 export function getActiveRuntimePreset(): string | null {
-  return activeRuntimePreset;
+  return readTuiSnapshot().activePreset;
 }
 
-/**
- * Returns the name of the previously active runtime preset (before the
- * current one), used to compute reset diffs when switching presets.
- */
-let previousRuntimePreset: string | null = null;
+export function setActiveRuntimePreset(name: string | null): void {
+  const snapshot = readTuiSnapshot();
+  recordTuiAgentModels({
+    agentModels: snapshot.agentModels,
+    agentVariants: snapshot.agentVariants,
+    activePreset: name,
+  });
+}
 
 export function getPreviousRuntimePreset(): string | null {
-  return previousRuntimePreset;
+  return null;
 }
 
-export function setActiveRuntimePresetWithPrevious(name: string | null): void {
-  previousRuntimePreset = activeRuntimePreset;
-  activeRuntimePreset = name;
+export function setActiveRuntimePresetWithPrevious(
+  name: string | null,
+): void {
+  setActiveRuntimePreset(name);
 }
 
 export function rollbackRuntimePreset(previous: string | null): void {
-  activeRuntimePreset = previous;
-  previousRuntimePreset = null;
+  setActiveRuntimePreset(previous);
 }

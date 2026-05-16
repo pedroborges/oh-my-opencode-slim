@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { stripJsonComments } from '../cli/config-io';
 import { getConfigSearchDirs } from '../cli/paths';
-import { getActiveRuntimePreset } from './runtime-preset';
+import { readTuiSnapshot } from '../tui-state';
 import { type PluginConfig, PluginConfigSchema } from './schema';
 
 /**
@@ -286,16 +286,15 @@ export function loadPluginConfig(
 
   // Override preset selection. Precedence:
   //   1. OH_MY_OPENCODE_SLIM_PRESET environment variable (explicit user intent).
-  //   2. Active runtime preset set via /preset command (persists across
-  //      Instance.dispose() re-init cycles because runtime-preset state is
-  //      module-level).
+  //   2. Active preset persisted in tui-state.json by /preset command
+  //      (survives Instance.dispose() re-init cycles).
   //   3. config.preset from the config file (default).
   const envPreset = process.env.OH_MY_OPENCODE_SLIM_PRESET;
-  const runtimePreset = getActiveRuntimePreset();
+  const tuiPreset = readTuiSnapshot().activePreset;
   if (envPreset) {
     config.preset = envPreset;
-  } else if (runtimePreset) {
-    config.preset = runtimePreset;
+  } else if (tuiPreset) {
+    config.preset = tuiPreset;
   }
 
   // Resolve preset and merge with root agents
