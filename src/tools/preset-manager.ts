@@ -45,6 +45,10 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
     }
   > | null = null;
 
+  // Handle for the deferred setImmediate, used to cancel a pending update
+  // if the user switches presets again before the previous one fires.
+  let pendingImmediateHandle: ReturnType<typeof setImmediate> | null = null;
+
   /**
    * Handle the /preset command from command.execute.before hook.
    *
@@ -254,8 +258,12 @@ export function createPresetManager(ctx: PluginInput, config: PluginConfig) {
     // Deferring with setImmediate lets opencode finish delivering the
     // success message above before the dispose fires.
     // See https://github.com/alvinunreal/oh-my-opencode-slim/issues/438
+    if (pendingImmediateHandle !== null) {
+      clearImmediate(pendingImmediateHandle);
+    }
     pendingConfigUpdate = allUpdates;
-    setImmediate(() => {
+    pendingImmediateHandle = setImmediate(() => {
+      pendingImmediateHandle = null;
       const updates = pendingConfigUpdate;
       pendingConfigUpdate = null;
       if (!updates) return;

@@ -1,10 +1,6 @@
 import type { AgentOverrideConfig, PluginConfig, Preset } from '../config';
 import { AGENT_ALIASES } from '../config/constants';
 import { getActiveRuntimePreset } from '../config/runtime-preset';
-import {
-  type MessageOverrideTarget,
-  scheduleDeferredMessageOverride,
-} from './preset-db-variant-override';
 
 interface ModelDescriptor {
   providerID: string;
@@ -86,7 +82,7 @@ function lookupPresetAgent(
  * Apply the active runtime preset's model + variant to an in-flight chat
  * message.
  *
- * OpenCode 1.15.x reads the agent's effective model/variant from
+ * OpenCode reads the agent's effective model/variant from
  * `user.model.{providerID,modelID,variant}` captured on the user message,
  * not from the live agent config. Without this hook, `/preset` changes
  * affect only newly created sessions — existing sessions keep their
@@ -95,15 +91,6 @@ function lookupPresetAgent(
  * Technique adapted from `code-yeongyu/oh-my-openagent`'s
  * `ultrawork-model-override`. See
  * https://github.com/alvinunreal/oh-my-opencode-slim/issues/438 for context.
- *
- * Stage A (in-band, sync):
- *   - Mutates `output.message.model.{providerID,modelID,variant}` and the
- *     flat `output.message.{variant,thinking}` aliases.
- *   - Affects the current turn's inference immediately.
- *
- * Stage B (deferred, bun-only):
- *   - Schedules a SQLite UPDATE on `opencode.db` so reload / chat history
- *     also reflect the override. No-op outside Bun.
  *
  * No-op when:
  *   - No runtime preset is active.
@@ -165,7 +152,7 @@ export function applyPresetVariantOverride(
   const sameVariant = targetVariant ? currentVariant === targetVariant : true;
   if (sameModel && sameVariant) return;
 
-  // Stage A: mutate the in-flight user message synchronously.
+  // Mutate the in-flight user message synchronously.
   if (currentModelObj) {
     if (targetModel) {
       currentModelObj.providerID = targetModel.providerID;
@@ -199,19 +186,4 @@ export function applyPresetVariantOverride(
       variant: targetVariant,
     },
   });
-
-  // Stage B: persist via bun:sqlite (no-op outside Bun).
-  const messageId =
-    typeof output.message.id === 'string'
-      ? (output.message.id as string)
-      : undefined;
-  if (messageId) {
-    const target: MessageOverrideTarget = {
-      ...(targetModel
-        ? { providerID: targetModel.providerID, modelID: targetModel.modelID }
-        : {}),
-      ...(targetVariant ? { variant: targetVariant } : {}),
-    };
-    scheduleDeferredMessageOverride(messageId, target, log);
-  }
 }
