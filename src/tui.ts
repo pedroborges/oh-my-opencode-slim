@@ -1,6 +1,7 @@
 import type { TuiPluginModule } from '@opencode-ai/plugin/tui';
 import type { JSX } from '@opentui/solid';
 import { createElement, insert, setProp } from '@opentui/solid';
+import { createSignal } from 'solid-js';
 import { DEFAULT_DISABLED_AGENTS, SUBAGENT_NAMES } from './config/constants';
 import { loadPluginConfig } from './config/loader';
 import {
@@ -194,10 +195,11 @@ const plugin: TuiPluginModule & { id: string } = {
     const version = meta.version ?? (await readPackageVersion()) ?? 'dev';
     let configDirectory = getTuiDirectory(api);
     let configInvalid = readConfigInvalid(configDirectory);
-    let snapshot = readTuiSnapshot();
+    const [getSnapshot, setSnapshot] = createSignal(readTuiSnapshot());
     const renderTimer = setInterval(async () => {
       try {
-        snapshot = await readTuiSnapshotAsync();
+        const next = await readTuiSnapshotAsync();
+        setSnapshot(next);
         const currentDirectory = getTuiDirectory(api);
         if (currentDirectory !== configDirectory) {
           configDirectory = currentDirectory;
@@ -218,7 +220,7 @@ const plugin: TuiPluginModule & { id: string } = {
       slots: {
         sidebar_content() {
           return renderSidebar(
-            snapshot,
+            getSnapshot(),
             version,
             api.theme.current,
             configInvalid,
